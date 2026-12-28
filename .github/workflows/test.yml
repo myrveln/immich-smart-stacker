@@ -2,6 +2,8 @@ name: Smart Stacker Tests
 
 on:
   push:
+    branches:
+      - master
   pull_request:
 
 jobs:
@@ -47,3 +49,51 @@ jobs:
         with:
           token: ${{ env.CODECOV_TOKEN }}
           files: tests/coverage.xml
+
+  integration:
+    needs: test
+    runs-on: ubuntu-24.04
+    env:
+      COMPOSE_FILE: tests/integration/compose.yaml
+      COMPOSE_PROJECT_NAME: immich-integration-${{ github.run_id }}-${{ github.run_attempt }}
+      IMMICH_TEST_WIKIMEDIA: "true"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+
+      - name: Install application dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt
+
+      - name: Start disposable Immich
+        run: docker compose --env-file tests/integration/immich-version.env up --detach --wait --wait-timeout 300
+
+      - name: Set local Immich API URL
+        run: |
+          port="$(docker compose --env-file tests/integration/immich-version.env port immich-server 2283 | awk -F: '{ print $NF }')"
+          echo "IMMICH_TEST_API_URL=http://127.0.0.1:${port}/api" >> "$GITHUB_ENV"
+
+      - name: Run synthetic and optional Wikimedia comparisons
+        run: python -m tests.integration.provision
+        env:
+          IMMICH_TEST_SUMMARY_FILE: ${{ runner.temp }}/immich-integration-summary.json
+
+      - name: Remove disposable Immich and volumes
+        if: always()
+        run: docker compose --env-file tests/integration/immich-version.env down --volumes --remove-orphans
+
+      - name: Upload sanitized integration summary
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: immich-integration-summary
+          path: ${{ runner.temp }}/immich-integration-summary.json
+          if-no-files-found: ignore
+          retention-days: 7

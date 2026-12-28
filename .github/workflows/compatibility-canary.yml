@@ -1,0 +1,113 @@
+name: Published Release Compatibility Canary
+
+on:
+  workflow_dispatch:
+  workflow_run:
+    workflows: ["Publish Docker image"]
+    types: [completed]
+
+concurrency:
+  group: published-release-compatibility-canary
+  cancel-in-progress: false
+
+jobs:
+  canary:
+    if: ${{ github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success' }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: read
+    env:
+      COMPOSE_FILE: tests/integration/compose.yaml
+      COMPOSE_PROJECT_NAME: immich-canary-${{ github.run_id }}-${{ github.run_attempt }}
+      IMMICH_TEST_DOCKER_NETWORK: immich-canary-${{ github.run_id }}-${{ github.run_attempt }}_default
+      IMMICH_TEST_APP_API_URL: http://immich-server:2283/api
+      IMMICH_TEST_WIKIMEDIA: "true"
+
+    steps:
+      - name: Checkout test harness
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+
+      - name: Install test harness dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements-dev.txt
+
+      - name: Resolve latest stable releases and pin the app image
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          app_tag="$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq '.tagName')"
+          immich_tag="$(gh release view --repo immich-app/immich --json tagName --jq '.tagName')"
+
+          if [[ ! "$app_tag" =~ ^v?[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Latest application release is not a stable version tag" >&2
+            exit 1
+          fi
+          if [[ ! "$immich_tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Latest Immich release is not a stable version tag" >&2
+            exit 1
+          fi
+
+          repository_lower="${GITHUB_REPOSITORY,,}"
+          app_repo="ghcr.io/${repository_lower}"
+          tagged_image="${app_repo}:${app_tag}"
+          docker pull "$tagged_image"
+          image_digest="$(docker image inspect --format='{{index .RepoDigests 0}}' "$tagged_image")"
+          case "$image_digest" in
+            "$app_repo"@sha256:*)
+              digest="${image_digest##*@sha256:}"
+              ;;
+            *)
+              echo "Could not resolve the published application image digest" >&2
+              exit 1
+              ;;
+          esac
+          if [[ ! "$digest" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "Could not resolve the published application image digest" >&2
+            exit 1
+          fi
+
+          {
+            echo "IMMICH_TEST_APP_VERSION=${app_tag}"
+            echo "IMMICH_TEST_APP_IMAGE=${image_digest}"
+            echo "IMMICH_SERVER_VERSION=${immich_tag}"
+            echo "IMMICH_EXPECTED_SERVER_VERSION=${immich_tag#v}"
+          } >> "$GITHUB_ENV"
+          echo "Selected application ${app_tag} (${image_digest}) and Immich ${immich_tag}"
+
+      - name: Start disposable latest-stable Immich
+        run: docker compose --env-file tests/integration/immich-version.env up --detach --wait --wait-timeout 300
+
+      - name: Set local Immich API URL
+        run: |
+          port="$(docker compose --env-file tests/integration/immich-version.env port immich-server 2283 | awk -F: '{ print $NF }')"
+          echo "IMMICH_TEST_API_URL=http://127.0.0.1:${port}/api" >> "$GITHUB_ENV"
+
+      - name: Run published-image compatibility assertions
+        run: python -m tests.integration.provision
+        env:
+          IMMICH_TEST_SUMMARY_FILE: ${{ runner.temp }}/immich-compatibility-summary.json
+
+      - name: Remove disposable Immich and volumes
+        if: always()
+        run: docker compose --env-file tests/integration/immich-version.env down --volumes --remove-orphans
+
+      - name: Upload sanitized compatibility summary
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: immich-compatibility-summary
+          path: ${{ runner.temp }}/immich-compatibility-summary.json
+          if-no-files-found: ignore
+          retention-days: 7

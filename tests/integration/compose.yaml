@@ -1,0 +1,51 @@
+services:
+  immich-server:
+    image: ghcr.io/immich-app/immich-server:${IMMICH_SERVER_VERSION:?Set IMMICH_SERVER_VERSION}
+    depends_on:
+      database:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      DB_HOSTNAME: database
+      DB_PORT: 5432
+      DB_USERNAME: postgres
+      DB_PASSWORD: integration-test
+      DB_DATABASE_NAME: immich
+      REDIS_HOSTNAME: redis
+    ports:
+      - "127.0.0.1::2283"
+    volumes:
+      - immich-library:/data
+      - immich-server-cache:/cache
+    restart: "no"
+
+  immich-machine-learning:
+    image: ghcr.io/immich-app/immich-machine-learning:${IMMICH_SERVER_VERSION:?Set IMMICH_SERVER_VERSION}
+    volumes:
+      - immich-model-cache:/cache
+    restart: "no"
+
+  database:
+    image: ghcr.io/immich-app/postgres:19-vectorchord1.5.0
+    environment:
+      POSTGRES_PASSWORD: integration-test
+      POSTGRES_USER: postgres
+      POSTGRES_DB: immich
+      POSTGRES_INITDB_ARGS: --data-checksums
+    volumes:
+      - immich-database:/var/lib/postgresql/data
+    shm_size: 128mb
+    restart: "no"
+
+  redis:
+    image: docker.io/valkey/valkey:9@sha256:3add1a336a920ea54770a001ab6feb3da5fceea96a40373a3a2cd469b815f0b7
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli ping | grep -q PONG"]
+    restart: "no"
+
+volumes:
+  immich-library:
+  immich-server-cache:
+  immich-model-cache:
+  immich-database:

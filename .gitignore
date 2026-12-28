@@ -26,6 +26,7 @@ dist/
 
 # Local runtime state
 .immich-smart-stacker-state.json
+.env
 
 # OS/editor files
 .DS_Store
