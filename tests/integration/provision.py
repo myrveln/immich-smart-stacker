@@ -13,7 +13,13 @@ from urllib.parse import urlparse
 
 import requests
 
-from tests.integration.assets import ASSET_FIXTURES, fixture_timestamp, make_asset_image
+from tests.integration.assets import (
+    ASSET_FIXTURES,
+    fixture_timestamp,
+    make_asset_image,
+    make_picture_variant,
+)
+from tests.integration.wikimedia import WikimediaUnavailable, download_picture_of_the_day
 
 
 DEFAULT_API_URL = "http://127.0.0.1:2283/api"
@@ -203,6 +209,27 @@ def _expected_server_version() -> str:
     return expected.removeprefix("v")
 
 
+def _upload_asset(base_url: str, api_key: str, name: str, image: bytes, created_at: str) -> str:
+    response = _request(
+        base_url,
+        "POST",
+        "/assets",
+        api_key=api_key,
+        expected_status=(200, 201),
+        data={
+            "fileCreatedAt": created_at,
+            "fileModifiedAt": created_at,
+            "filename": f"{name}.jpg",
+            "isFavorite": "false",
+        },
+        files={"assetData": (f"{name}.jpg", image, "image/jpeg")},
+    )
+    asset_id = _response_json(response, "asset upload").get("id")
+    if not isinstance(asset_id, str) or not asset_id:
+        raise IntegrationSetupError("Immich upload response did not contain an asset ID")
+    return asset_id
+
+
 def provision_environment() -> ProvisionedEnvironment:
     base_url = _api_url()
     version_body = _response_json(
@@ -288,30 +315,13 @@ def provision_environment() -> ProvisionedEnvironment:
     for fixture in ASSET_FIXTURES:
         created_at = fixture_timestamp(start, fixture.offset_seconds)
         image_bytes = make_asset_image(fixture.image_kind, fixture.variation)
-        response = _request(
+        asset_ids[fixture.owner][fixture.name] = _upload_asset(
             base_url,
-            "POST",
-            "/assets",
-            api_key=api_keys[fixture.owner],
-            expected_status=(200, 201),
-            data={
-                "fileCreatedAt": created_at,
-                "fileModifiedAt": created_at,
-                "filename": f"{fixture.name}.jpg",
-                "isFavorite": "false",
-            },
-            files={
-                "assetData": (
-                    f"{fixture.name}.jpg",
-                    image_bytes,
-                    "image/jpeg",
-                )
-            },
+            api_keys[fixture.owner],
+            fixture.name,
+            image_bytes,
+            created_at,
         )
-        asset_id = _response_json(response, "asset upload").get("id")
-        if not isinstance(asset_id, str) or not asset_id:
-            raise IntegrationSetupError("Immich upload response did not contain an asset ID")
-        asset_ids[fixture.owner][fixture.name] = asset_id
 
     return ProvisionedEnvironment(
         server_version=server_version,
@@ -380,6 +390,7 @@ def _run_stacker(
     scenario: str,
     *,
     dry_run: bool,
+    since: str | None = None,
 ) -> dict[str, int]:
     host_environment = {
         name: os.environ[name]
@@ -400,7 +411,6 @@ def _run_stacker(
         "IMMICH_API_KEY": api_key,
         "ALL_USERS": "true",
         "CROSS_USER_SHARED": "true",
-        "LAST_N_DAYS": "1",
         "TEMPORAL_WINDOW": "2",
         "HASH_THRESHOLD": "8",
         "OUTPUT_JSON": "true",
@@ -409,14 +419,18 @@ def _run_stacker(
     arguments = [
         "--all-users",
         "--cross-user-shared",
-        "--last-n-days",
-        "1",
         "--temporal-window",
         "2",
         "--hash-threshold",
         "8",
         "--output-json",
     ]
+    if since is None:
+        app_environment["LAST_N_DAYS"] = "1"
+        arguments.extend(["--last-n-days", "1"])
+    else:
+        app_environment["SINCE"] = since
+        arguments.extend(["--since", since])
     if dry_run:
         arguments.append("--dry-run")
 
@@ -541,12 +555,14 @@ def _verify_owner_local_stack(
     base_url: str,
     provisioned: ProvisionedEnvironment,
     owner: str,
+    *,
+    fixture_prefix: str = "match-",
 ) -> tuple[str, int]:
     owner_asset_ids = set(provisioned.asset_ids[owner].values())
     target_asset_ids = {
         asset_id
         for fixture_name, asset_id in provisioned.asset_ids[owner].items()
-        if fixture_name.startswith("match-")
+        if fixture_name.startswith(fixture_prefix)
     }
     if len(target_asset_ids) != 2:
         raise IntegrationSetupError("Expected exactly two matching assets for the stack owner")
@@ -719,6 +735,82 @@ def _exercise_partner_stacking(
     )
 
 
+def _exercise_wikimedia(
+    provisioned: ProvisionedEnvironment,
+    summary: dict[str, Any],
+) -> None:
+    result = summary["wikimedia"]
+    if os.getenv("IMMICH_TEST_WIKIMEDIA") != "true":
+        result.update(status="skipped", reason="Optional Wikimedia check is not enabled")
+        return
+    try:
+        picture = download_picture_of_the_day()
+    except WikimediaUnavailable as exc:
+        result.update(status="skipped", reason=str(exc))
+        return
+
+    result.update(
+        status="running",
+        date=picture.date,
+        source=picture.source_url,
+        transformation="JPEG re-encoding, 0-3% brightness adjustment, distinct EXIF timestamps",
+    )
+    base_url = _api_url()
+    start = datetime.now(timezone.utc) - timedelta(minutes=10)
+    for variation, owner in enumerate(("user_a", "user_a", "user_b", "user_b")):
+        name = f"wikimedia-{variation}"
+        asset_id = _upload_asset(
+            base_url,
+            provisioned.api_keys[owner],
+            name,
+            make_picture_variant(picture.image, start, variation),
+            fixture_timestamp(start, variation * 0.25),
+        )
+        provisioned.asset_ids[owner][name] = asset_id
+    for owner in ("user_a", "user_b"):
+        uploaded_ids = {
+            asset_id
+            for name, asset_id in provisioned.asset_ids[owner].items()
+            if name.startswith("wikimedia-")
+        }
+        if len(uploaded_ids) != 2:
+            raise IntegrationSetupError("Immich deduplicated the Wikimedia comparison fixtures")
+
+    expected = {
+        "assetsAfterTimeFilter": 4,
+        "temporalClusters": 1,
+        "candidateGroups": 1,
+        "disjointTargets": 1,
+        "stacksCreated": 1,
+        "crossUserGroupsDetected": 1,
+        "crossUserLocalTargets": 1,
+        "inaccessibleAssets": 0,
+    }
+    for dry_run, name in (
+        (True, "wikimedia_dry_run"),
+        (False, "wikimedia_real_stack_run"),
+    ):
+        counters = _run_stacker(
+            base_url,
+            provisioned.api_keys["user_b"],
+            name,
+            dry_run=dry_run,
+            since=fixture_timestamp(start, -1),
+        )
+        _assert_counters(name, counters, expected)
+        summary["scenarios"].append({"name": name, "counters": counters})
+        if dry_run and _get_stacks(base_url, provisioned.api_keys["user_b"]):
+            raise IntegrationSetupError("Wikimedia dry-run unexpectedly created a stack")
+
+    _, stack_count = _verify_owner_local_stack(
+        base_url, provisioned, "user_b", fixture_prefix="wikimedia-"
+    )
+    summary["ownerLocalStacks"].append(
+        {"owner": "user_b", "stackCount": stack_count, "assetCount": 2, "ownerLocal": True}
+    )
+    result["status"] = "passed"
+
+
 def _passed_api_status(
     provisioned: ProvisionedEnvironment,
     scenarios: list[dict[str, Any]],
@@ -765,6 +857,30 @@ def _summary_markdown(summary: dict[str, Any]) -> str:
         )
     else:
         lines.append("| API checks | Not completed |")
+
+    wikimedia = summary.get("wikimedia")
+    if wikimedia:
+        lines.extend(
+            [
+                "",
+                "### Wikimedia Picture of the Day",
+                "",
+                f"Result: **{_markdown_cell(wikimedia['status']).upper()}**",
+            ]
+        )
+        if wikimedia.get("source"):
+            lines.extend(
+                [
+                    "",
+                    f"UTC date: {_markdown_cell(wikimedia['date'])}",
+                    "",
+                    f"Source and licensing: [Wikimedia Commons file page]({wikimedia['source']})",
+                    "",
+                    f"Variants: {_markdown_cell(wikimedia['transformation'])}",
+                ]
+            )
+        if wikimedia.get("reason"):
+            lines.extend(["", f"Not tested: {_markdown_cell(wikimedia['reason'])}"])
 
     scenarios = summary.get("scenarios", [])
     if scenarios:
@@ -844,6 +960,7 @@ def main() -> int:
         "provisioned": {},
         "scenarios": [],
         "ownerLocalStacks": [],
+        "wikimedia": {"status": "not_run"},
     }
     try:
         provisioned = provision_environment()
@@ -855,12 +972,18 @@ def main() -> int:
             summary["scenarios"],
             summary["ownerLocalStacks"],
         )
+        _exercise_wikimedia(provisioned, summary)
+        summary["provisioned"]["assets"] = sum(
+            len(assets) for assets in provisioned.asset_ids.values()
+        )
         summary["apiStatus"] = _passed_api_status(
             provisioned,
             summary["scenarios"],
             summary["ownerLocalStacks"],
         )
     except IntegrationSetupError as exc:
+        if summary["wikimedia"]["status"] == "running":
+            summary["wikimedia"]["status"] = "failed"
         summary["status"] = "failed"
         summary["failure"] = str(exc)
         _write_summary(summary)

@@ -426,6 +426,8 @@ deactivate
 
 The repository includes a GitHub Actions test workflow that runs pytest with coverage, writes a coverage summary to the job summary, and uploads `tests/coverage.xml` as an artifact. Its separate integration job starts a disposable, version-pinned Immich server and uses deterministic synthetic assets to verify partner filtering, cross-user grouping, and owner-local stack writes. A published-release compatibility canary runs after successful image publishing or by manual dispatch, using the latest stable Immich server and the published application image pinned by digest. Both jobs remove the test containers and volumes, write a sanitized result summary to the Actions run summary, and upload only aggregate JSON.
 
+Both integration workflows also attempt an optional comparison using Wikimedia Commons' Picture of the Day for the current UTC date. The harness requests an 800-pixel image with an identifying User-Agent and a bounded download, then generates four JPEG variants with slight brightness changes and distinct capture timestamps. An isolated time window verifies similarity detection, dry-run behavior, and an owner-local stack using the actual application. Download or unsupported-image failures are reported as **skipped** without weakening the required synthetic checks; application or comparison failures after a successful download fail the job. The summary links to the Commons file page for source and licensing information. Downloaded images and variants are temporary and are not committed or uploaded as artifacts.
+
 ## Release Flow
 
 Releases are automated after the test workflow succeeds on `master`.

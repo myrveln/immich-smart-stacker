@@ -2,7 +2,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from io import BytesIO
 
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageEnhance
 
 
 @dataclass(frozen=True)
@@ -52,3 +52,15 @@ def make_asset_image(image_kind: str, variation: int = 0) -> bytes:
 def fixture_timestamp(start: datetime, offset_seconds: float) -> str:
     value = start + timedelta(seconds=offset_seconds)
     return value.astimezone(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def make_picture_variant(image_bytes: bytes, start: datetime, variation: int) -> bytes:
+    with Image.open(BytesIO(image_bytes)) as source:
+        image = ImageEnhance.Brightness(source.convert("RGB")).enhance(1 + variation * 0.01)
+    captured_at = start + timedelta(seconds=variation * 0.25)
+    exif = Image.Exif()
+    exif[36867] = captured_at.strftime("%Y:%m:%d %H:%M:%S")
+    exif[37521] = f"{captured_at.microsecond:06d}"
+    output = BytesIO()
+    image.save(output, format="JPEG", quality=93, exif=exif)
+    return output.getvalue()

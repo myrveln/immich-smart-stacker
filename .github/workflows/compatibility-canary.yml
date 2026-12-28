@@ -22,6 +22,7 @@ jobs:
       COMPOSE_PROJECT_NAME: immich-canary-${{ github.run_id }}-${{ github.run_attempt }}
       IMMICH_TEST_DOCKER_NETWORK: immich-canary-${{ github.run_id }}-${{ github.run_attempt }}_default
       IMMICH_TEST_APP_API_URL: http://immich-server:2283/api
+      IMMICH_TEST_WIKIMEDIA: "true"
 
     steps:
       - name: Checkout test harness
