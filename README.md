@@ -428,6 +428,8 @@ The repository includes a GitHub Actions test workflow that runs pytest with cov
 
 Both integration workflows also attempt an optional comparison using Wikimedia Commons' Picture of the Day for the current UTC date. The harness requests an 800-pixel image with an identifying User-Agent and a bounded download, then generates four JPEG variants with slight brightness changes and distinct capture timestamps. An isolated time window verifies similarity detection, dry-run behavior, and an owner-local stack using the actual application. Download or unsupported-image failures are reported as **skipped** without weakening the required synthetic checks; application or comparison failures after a successful download fail the job. The summary links to the Commons file page for source and licensing information. Downloaded images and variants are temporary and are not committed or uploaded as artifacts.
 
+See the [integration test guide](tests/integration/README.md) for running the disposable server and checks locally.
+
 ## Release Flow
 
 Releases are automated after the test workflow succeeds on `master`.

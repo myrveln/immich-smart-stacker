@@ -230,7 +230,18 @@ def _upload_asset(base_url: str, api_key: str, name: str, image: bytes, created_
     return asset_id
 
 
+def _local_credentials_enabled() -> bool:
+    if os.getenv("IMMICH_TEST_PRINT_CREDENTIALS") != "true":
+        return False
+    if os.getenv("CI") or os.getenv("GITHUB_ACTIONS") or not sys.stdout.isatty():
+        raise IntegrationSetupError(
+            "Printing test credentials requires an interactive local terminal and is disabled in CI"
+        )
+    return True
+
+
 def provision_environment() -> ProvisionedEnvironment:
+    show_credentials = _local_credentials_enabled()
     base_url = _api_url()
     version_body = _response_json(
         _request(base_url, "GET", "/server/version", expected_status=(200,)),
@@ -305,6 +316,13 @@ def provision_environment() -> ProvisionedEnvironment:
 
     if len(set(api_keys.values())) != 3:
         raise IntegrationSetupError("Immich did not create three distinct user API keys")
+
+    if show_credentials:
+        print("\nDisposable Immich login credentials (do not share or record):")
+        credentials = {"admin": (admin_email, admin_password)} | user_credentials
+        for role, (email, password) in credentials.items():
+            print(f"  {role}: {email} / {password}")
+        print()
 
     asset_ids: dict[str, dict[str, str]] = {
         "user_a": {},
