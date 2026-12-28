@@ -309,10 +309,10 @@ Behavior notes:
 - Keep using your API server URL (`http://<host>:2283` is recommended)
 - Verify the key has `asset:read` permission
 
-### "400 on /api/search/metadata" after upgrading to Immich 3.x
-- Immich 3.x validates metadata search payloads more strictly than older versions.
-- Use the latest script version: it now prefers `page`/`size` and auto-falls back for legacy servers.
-- If this persists, run with `--verbose` and check the first error response body for invalid fields.
+### "400 on /api/search/metadata" after upgrading Immich
+- Immich validates metadata search payloads strictly; requests must use JSON.
+- The client uses cursor pagination (`cursor`/`nextCursor`) and falls back to `page`/`size` for older servers.
+- If this persists, run with `--verbose` and check the validation error for invalid fields.
 
 ### Too many/few stacks created
 - Adjust `--hash-threshold`:
