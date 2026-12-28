@@ -4,13 +4,15 @@ from tests.integration.provision import _write_summary
 
 
 def test_write_summary_reports_versions_counters_and_owner_assertions(monkeypatch, tmp_path):
+    app_release_tag = "app-release-tag-from-summary"
+    server_version = "server-version-from-api"
     summary = {
         "status": "passed",
         "applicationRelease": {
-            "tag": "v1.0.0",
-            "image": "ghcr.io/myrveln/immich-smart-stacker@sha256:" + "a" * 64,
+            "tag": app_release_tag,
+            "image": "published-app-image@sha256:" + "a" * 64,
         },
-        "serverVersion": "4.0.1",
+        "serverVersion": server_version,
         "apiStatus": {"GET /server/version": "passed"},
         "provisioned": {"users": 3, "assets": 7},
         "scenarios": [
@@ -39,7 +41,7 @@ def test_write_summary_reports_versions_counters_and_owner_assertions(monkeypatc
 
     assert json.loads(json_path.read_text(encoding="utf-8")) == summary
     markdown = markdown_path.read_text(encoding="utf-8")
-    assert "v1.0.0" in markdown
-    assert "4.0.1" in markdown
+    assert app_release_tag in markdown
+    assert server_version in markdown
     assert "| user_b_timeline_enabled_dry_run | 6 | 1 | 1 | 1 | 1 | 0 |" in markdown
     assert "| user_b | 1 | 2 | PASS |" in markdown
