@@ -1,6 +1,9 @@
 {
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
-  "extends": ["config:recommended", ":dependencyDashboard"],
+  "extends": ["config:recommended"],
+  "dependencyDashboard": {
+    "enabled": true
+  },
   "addLabels": ["release:none"],
   "ignorePresets": [":ignoreModulesAndTests"],
   "ignorePaths": [
@@ -15,7 +18,7 @@
   "customManagers": [
     {
       "customType": "regex",
-      "managerFilePatterns": ["/^tests/integration/immich-version\\.env$/"],
+      "managerFilePatterns": ["/^tests\\/integration\\/immich-version\\.env$/"],
       "matchStrings": ["IMMICH_SERVER_VERSION=(?<currentValue>[^\\s]+)"],
       "depNameTemplate": "ghcr.io/immich-app/immich-server",
       "datasourceTemplate": "docker",
