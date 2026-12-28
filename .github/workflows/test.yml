@@ -37,7 +37,7 @@ jobs:
 
       - name: Upload coverage artifact
         if: always()
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: coverage-xml
           path: tests/coverage.xml
@@ -91,7 +91,7 @@ jobs:
 
       - name: Upload sanitized integration summary
         if: always()
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@v7
         with:
           name: immich-integration-summary
           path: ${{ runner.temp }}/immich-integration-summary.json
