@@ -2,7 +2,7 @@
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
   "extends": ["config:recommended"],
   "dependencyDashboard": {
-    "enabled": true
+    "enabled": true,
     "title": "Renovate Dependency Dashboard"
   },
   "addLabels": ["release:none"],
