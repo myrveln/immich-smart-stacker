@@ -27,30 +27,26 @@ same file used by the pull-request workflow.
 
 ## Run locally
 
-Run this complete block from the repository root in a POSIX-compatible shell
-such as Bash or Zsh:
+Run this complete block from the repository root in an interactive local
+terminal using Bash or Zsh. It starts the services, runs the checks, and
+continues streaming their logs until you press **Ctrl+C**:
 
 ```sh
 (
   set -eu
-  # Set to true to retain the server and show disposable logins in the terminal.
-  INSPECT=false
   unset IMMICH_SERVER_VERSION IMMICH_EXPECTED_SERVER_VERSION
   unset IMMICH_TEST_APP_IMAGE IMMICH_TEST_APP_VERSION IMMICH_TEST_DOCKER_NETWORK
   unset IMMICH_TEST_APP_API_URL IMMICH_TEST_SUMMARY_FILE GITHUB_STEP_SUMMARY
   export COMPOSE_FILE=tests/integration/compose.yaml
   export COMPOSE_PROJECT_NAME="immich-local-$(date +%s)-$$"
-  export IMMICH_TEST_PRINT_CREDENTIALS="$INSPECT"
+  export IMMICH_TEST_PRINT_CREDENTIALS=true
 
   cleanup() {
-    if [ "$INSPECT" = true ]; then
-      printf 'Test project retained: %s\n' "$COMPOSE_PROJECT_NAME"
-      printf 'Remove it when finished: docker compose --project-name %s --file tests/integration/compose.yaml --env-file tests/integration/immich-version.env down --volumes --remove-orphans\n' "$COMPOSE_PROJECT_NAME"
-    else
-      docker compose --env-file tests/integration/immich-version.env down --volumes --remove-orphans
-    fi
+    docker compose --env-file tests/integration/immich-version.env down --volumes --remove-orphans
   }
   trap cleanup EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
   docker compose --env-file tests/integration/immich-version.env up --detach --wait --wait-timeout 300
 
   port="$(docker compose --env-file tests/integration/immich-version.env port immich-server 2283 | awk -F: '{ print $NF }')"
@@ -58,27 +54,23 @@ such as Bash or Zsh:
   IMMICH_TEST_API_URL="http://127.0.0.1:${port}/api" \
     IMMICH_TEST_WIKIMEDIA=true \
     .venv/bin/python -m tests.integration.provision
+
+  printf '\nTests finished. Streaming service logs; press Ctrl+C to stop and clean up.\n'
+  docker compose --env-file tests/integration/immich-version.env logs --follow
 )
 ```
 
-With the default `INSPECT=false`, the trap removes this run's containers and
-volumes on completion or failure.
+The harness prints generated admin and test-user email/password pairs to your
+terminal; API keys are not printed. Open the displayed loopback UI URL and sign
+in with a test account while the logs stream. The credentials are not included
+in the JSON summary or Actions artifacts. Treat them as secrets: do not share,
+record, or paste the terminal output into logs. Credential printing is rejected
+in CI or without an interactive terminal.
 
-### Keep the server for inspection
-
-Set `INSPECT=true` in the block and run it **directly in an interactive local
-terminal**, not in CI or with output redirected. The harness prints generated
-admin and test-user email/password pairs to that terminal only; API keys are not
-printed. Open the displayed loopback UI URL and sign in with one of those test
-accounts. These credentials are not included in the JSON summary or Actions
-artifacts. Treat them as secrets: do not share, record, or paste the terminal
-output into logs. The harness rejects credential printing in CI or without an
-interactive terminal.
-
-In inspection mode the project and volumes remain even if a test fails. The
-block prints the exact cleanup command; run it when finished. To clean up after
-an interrupted run if that command was not printed, identify the
-`immich-local-...` project using `docker compose ls -a`, then run:
+Ctrl+C stops the log stream and removes this project's containers and volumes.
+Cleanup also runs if setup or the tests fail. If the shell is forcibly terminated
+before cleanup can run, identify the `immich-local-...` project using
+`docker compose ls -a`, then run:
 
 ```sh
 docker compose --project-name <project-name> --file tests/integration/compose.yaml \
@@ -103,11 +95,10 @@ generates four slightly different JPEGs, uploads two per partner, and tests
 mixed-owner similarity detection and a real owner-local stack for user B. A
 download or unsupported-image failure skips only this optional check and
 includes the reason in the summary; a comparison or stack assertion failure
-fails the run. Set `IMMICH_TEST_WIKIMEDIA=false` to run only the required
-synthetic scenarios.
+fails the run.
 
-Apart from the explicitly requested local inspection credentials, the harness
-prints a sanitized JSON summary. Counts are **per scenario**, not
+Apart from the displayed disposable login credentials, the harness prints a
+sanitized JSON summary. Counts are **per scenario**, not
 cumulative: `stacksCreated` in a dry-run counts stacks that *would* be created.
 The Wikimedia `inputAssetsTotal` is measured before the time filter; the
 scenario asserts that four assets remain after filtering. Images are not saved
