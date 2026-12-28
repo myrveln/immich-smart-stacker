@@ -430,6 +430,8 @@ Both integration workflows also attempt an optional comparison using Wikimedia C
 
 See the [integration test guide](tests/integration/README.md) for running the disposable server and checks locally.
 
+Renovate tracks the pinned [integration server version](tests/integration/immich-version.env) as well as Compose, Dockerfile, GitHub Actions, and Python dependencies. Its Dependency Dashboard issue lists detected and pending updates; Renovate opens update pull requests subject to its default rate limits. Renovate PRs receive `release:none` by default. Remove that label before applying a release label when an update should trigger a release.
+
 ## Release Flow
 
 Releases are automated after the test workflow succeeds on `master`.
