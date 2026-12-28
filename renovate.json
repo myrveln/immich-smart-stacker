@@ -3,6 +3,7 @@
   "extends": ["config:recommended"],
   "dependencyDashboard": {
     "enabled": true
+    "title": "Renovate Dependency Dashboard"
   },
   "addLabels": ["release:none"],
   "ignorePresets": [":ignoreModulesAndTests"],
