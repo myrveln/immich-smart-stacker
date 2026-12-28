@@ -424,7 +424,7 @@ deactivate
 
 ## Testing and Coverage
 
-The repository includes a GitHub Actions test workflow that runs pytest with coverage, writes a coverage summary to the job summary, and uploads `tests/coverage.xml` as an artifact. Its separate integration job starts a disposable, version-pinned Immich server and uses deterministic synthetic assets to verify partner filtering, cross-user grouping, and owner-local stack writes. It removes the test containers and volumes and uploads only a sanitized aggregate summary.
+The repository includes a GitHub Actions test workflow that runs pytest with coverage, writes a coverage summary to the job summary, and uploads `tests/coverage.xml` as an artifact. Its separate integration job starts a disposable, version-pinned Immich server and uses deterministic synthetic assets to verify partner filtering, cross-user grouping, and owner-local stack writes. A published-release compatibility canary runs after successful image publishing or by manual dispatch, using the latest stable Immich server and the published application image pinned by digest. Both jobs remove the test containers and volumes, write a sanitized result summary to the Actions run summary, and upload only aggregate JSON.
 
 ## Release Flow
 

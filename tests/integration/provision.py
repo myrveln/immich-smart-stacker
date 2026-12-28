@@ -67,6 +67,15 @@ def _api_url() -> str:
     return value
 
 
+def _safe_endpoint(path: str) -> str:
+    endpoint = path.split("?", 1)[0]
+    if endpoint.startswith("/partners/"):
+        return "/partners/{id}"
+    if endpoint.startswith("/stacks/"):
+        return "/stacks/{id}"
+    return endpoint
+
+
 def _request(
     base_url: str,
     method: str,
@@ -96,11 +105,14 @@ def _request(
             timeout=30,
         )
     except requests.RequestException as exc:
-        raise IntegrationSetupError(f"Immich API request failed ({type(exc).__name__})") from None
+        raise IntegrationSetupError(
+            f"Immich API {method} {_safe_endpoint(path)} failed ({type(exc).__name__})"
+        ) from None
 
     if response.status_code not in expected_status:
         raise IntegrationSetupError(
-            f"Immich API {method} returned HTTP {response.status_code}"
+            f"Immich API {method} {_safe_endpoint(path)} returned HTTP "
+            f"{response.status_code}; expected {expected_status}"
         )
     return response
 
@@ -182,6 +194,15 @@ def _pinned_server_version() -> str:
     return match.group(1).removeprefix("v")
 
 
+def _expected_server_version() -> str:
+    expected = os.getenv("IMMICH_EXPECTED_SERVER_VERSION")
+    if expected is None:
+        return _pinned_server_version()
+    if re.fullmatch(r"v?\d+\.\d+\.\d+", expected) is None:
+        raise IntegrationSetupError("Expected Immich version must be a stable semantic version")
+    return expected.removeprefix("v")
+
+
 def provision_environment() -> ProvisionedEnvironment:
     base_url = _api_url()
     version_body = _response_json(
@@ -191,8 +212,8 @@ def provision_environment() -> ProvisionedEnvironment:
     server_version = ".".join(
         str(version_body.get(part, "")) for part in ("major", "minor", "patch")
     )
-    if server_version != _pinned_server_version():
-        raise IntegrationSetupError("Immich server version does not match the pinned test version")
+    if server_version != _expected_server_version():
+        raise IntegrationSetupError("Immich server version does not match the expected test version")
 
     suffix = secrets.token_hex(6)
     admin_email = f"admin-{suffix}@example.invalid"
@@ -360,28 +381,32 @@ def _run_stacker(
     *,
     dry_run: bool,
 ) -> dict[str, int]:
-    environment = {
+    host_environment = {
         name: os.environ[name]
-        for name in ("PATH", "HOME", "TMPDIR", "LANG", "LC_ALL")
+        for name in (
+            "PATH",
+            "HOME",
+            "TMPDIR",
+            "LANG",
+            "LC_ALL",
+            "DOCKER_HOST",
+            "DOCKER_CONTEXT",
+            "XDG_RUNTIME_DIR",
+        )
         if name in os.environ
     }
-    environment.update(
-        {
-            "IMMICH_API_URL": base_url,
-            "IMMICH_API_KEY": api_key,
-            "ALL_USERS": "true",
-            "CROSS_USER_SHARED": "true",
-            "LAST_N_DAYS": "1",
-            "TEMPORAL_WINDOW": "2",
-            "HASH_THRESHOLD": "8",
-            "OUTPUT_JSON": "true",
-            "DRY_RUN": "true" if dry_run else "false",
-        }
-    )
-    command = [
-        sys.executable,
-        "-m",
-        "immich_smart_stacker",
+    app_environment = {
+        "IMMICH_API_URL": base_url,
+        "IMMICH_API_KEY": api_key,
+        "ALL_USERS": "true",
+        "CROSS_USER_SHARED": "true",
+        "LAST_N_DAYS": "1",
+        "TEMPORAL_WINDOW": "2",
+        "HASH_THRESHOLD": "8",
+        "OUTPUT_JSON": "true",
+        "DRY_RUN": "true" if dry_run else "false",
+    }
+    arguments = [
         "--all-users",
         "--cross-user-shared",
         "--last-n-days",
@@ -393,15 +418,60 @@ def _run_stacker(
         "--output-json",
     ]
     if dry_run:
-        command.append("--dry-run")
+        arguments.append("--dry-run")
 
     try:
         with tempfile.TemporaryDirectory(prefix="immich-stacker-state-") as temp_dir:
-            environment["SMART_STACKER_STATE_FILE"] = str(Path(temp_dir) / "state.json")
+            app_image = os.getenv("IMMICH_TEST_APP_IMAGE")
+            if app_image:
+                docker_network = os.getenv("IMMICH_TEST_DOCKER_NETWORK")
+                if not docker_network:
+                    raise IntegrationSetupError(
+                        "IMMICH_TEST_DOCKER_NETWORK is required for published-image runs"
+                    )
+                app_environment["IMMICH_API_URL"] = os.getenv(
+                    "IMMICH_TEST_APP_API_URL",
+                    base_url,
+                )
+                app_environment["SMART_STACKER_STATE_FILE"] = (
+                    "/tmp/immich-smart-stacker-state.json"
+                )
+                env_file = Path(temp_dir) / "app.env"
+                env_file.write_text(
+                    "".join(f"{key}={value}\n" for key, value in app_environment.items()),
+                    encoding="utf-8",
+                )
+                env_file.chmod(0o600)
+                command = [
+                    "docker",
+                    "run",
+                    "--rm",
+                    "--pull=never",
+                    "--network",
+                    docker_network,
+                    "--env-file",
+                    str(env_file),
+                    app_image,
+                    *arguments,
+                ]
+                process_environment = host_environment
+                working_directory = None
+            else:
+                app_environment["SMART_STACKER_STATE_FILE"] = str(
+                    Path(temp_dir) / "state.json"
+                )
+                process_environment = host_environment | app_environment
+                command = [
+                    sys.executable,
+                    "-m",
+                    "immich_smart_stacker",
+                    *arguments,
+                ]
+                working_directory = Path(__file__).resolve().parents[2]
             completed = subprocess.run(
                 command,
-                cwd=Path(__file__).resolve().parents[2],
-                env=environment,
+                cwd=working_directory,
+                env=process_environment,
                 capture_output=True,
                 text=True,
                 timeout=180,
@@ -409,6 +479,8 @@ def _run_stacker(
             )
     except subprocess.TimeoutExpired:
         raise IntegrationSetupError(f"Smart Stacker {scenario} run timed out") from None
+    except FileNotFoundError:
+        raise IntegrationSetupError(f"Required executable unavailable for {scenario}") from None
 
     if completed.returncode != 0:
         raise IntegrationSetupError(
@@ -609,7 +681,9 @@ def _exercise_partner_stacking(
     )
 
     stack_id, stack_count = _verify_owner_local_stack(base_url, provisioned, "user_b")
-    stack_checks.append({"owner": "user_b", "stackCount": stack_count, "assetCount": 2})
+    stack_checks.append(
+        {"owner": "user_b", "stackCount": stack_count, "assetCount": 2, "ownerLocal": True}
+    )
     _delete_stack(base_url, provisioned, "user_b", stack_id)
 
     _create_partner(base_url, provisioned, "user_b", "user_a")
@@ -640,7 +714,110 @@ def _exercise_partner_stacking(
     )
 
     _, stack_count = _verify_owner_local_stack(base_url, provisioned, "user_a")
-    stack_checks.append({"owner": "user_a", "stackCount": stack_count, "assetCount": 2})
+    stack_checks.append(
+        {"owner": "user_a", "stackCount": stack_count, "assetCount": 2, "ownerLocal": True}
+    )
+
+
+def _passed_api_status(
+    provisioned: ProvisionedEnvironment,
+    scenarios: list[dict[str, Any]],
+    stack_checks: list[dict[str, Any]],
+) -> dict[str, str]:
+    asset_count = sum(len(assets) for assets in provisioned.asset_ids.values())
+    return {
+        "GET /server/version": "passed",
+        "admin and test-user authentication": "passed",
+        "POST /admin/users and POST /api-keys": "passed",
+        f"POST /assets ({asset_count} uploads)": "passed",
+        "POST/GET/PUT /partners": "passed",
+        f"POST /search/metadata and thumbnail reads ({len(scenarios)} runs)": "passed",
+        f"GET/POST/DELETE /stacks ({len(stack_checks)} owner checks)": "passed",
+    }
+
+
+def _markdown_cell(value: Any) -> str:
+    return str(value).replace("\r", " ").replace("\n", " ").replace("|", "\\|").replace("`", "\\`")
+
+
+def _summary_markdown(summary: dict[str, Any]) -> str:
+    application = summary.get("applicationRelease", {})
+    api_status = summary.get("apiStatus", {})
+    lines = [
+        "## Immich compatibility summary",
+        "",
+        "| Check | Result |",
+        "| --- | --- |",
+        f"| Application release | `{_markdown_cell(application.get('tag', 'unknown'))}` |",
+        f"| Application image | `{_markdown_cell(application.get('image', 'unknown'))}` |",
+        f"| Immich server | `{_markdown_cell(summary.get('serverVersion', 'unknown'))}` |",
+        f"| Overall result | **{_markdown_cell(summary.get('status', 'unknown')).upper()}** |",
+        "",
+        "### Endpoint/API status",
+        "",
+        "| Endpoint or operation | Result |",
+        "| --- | --- |",
+    ]
+    if api_status:
+        lines.extend(
+            f"| `{_markdown_cell(endpoint)}` | {_markdown_cell(status)} |"
+            for endpoint, status in api_status.items()
+        )
+    else:
+        lines.append("| API checks | Not completed |")
+
+    scenarios = summary.get("scenarios", [])
+    if scenarios:
+        lines.extend(
+            [
+                "",
+                "### Candidate and stack counters",
+                "",
+                "| Scenario | Assets | Candidates | Mixed-owner groups | Owner-local targets | Stacks created | Inaccessible |",
+                "| --- | ---: | ---: | ---: | ---: | ---: | ---: |",
+            ]
+        )
+        for scenario in scenarios:
+            counters = scenario["counters"]
+            lines.append(
+                "| "
+                + " | ".join(
+                    _markdown_cell(value)
+                    for value in (
+                        scenario["name"],
+                        counters["inputAssetsTotal"],
+                        counters["candidateGroups"],
+                        counters["crossUserGroupsDetected"],
+                        counters["crossUserLocalTargets"],
+                        counters["stacksCreated"],
+                        counters["inaccessibleAssets"],
+                    )
+                )
+                + " |"
+            )
+
+    owner_stacks = summary.get("ownerLocalStacks", [])
+    if owner_stacks:
+        lines.extend(
+            [
+                "",
+                "### Owner-local stack assertions",
+                "",
+                "| Test user | Stack count | Assets in stack | Result |",
+                "| --- | ---: | ---: | --- |",
+            ]
+        )
+        for stack in owner_stacks:
+            lines.append(
+                f"| {_markdown_cell(stack['owner'])} | {stack['stackCount']} | "
+                f"{stack['assetCount']} | "
+                f"{'PASS' if stack.get('ownerLocal') is True else 'FAIL'} |"
+            )
+
+    failure = summary.get("failure")
+    if failure:
+        lines.extend(["", f"Failure: {_markdown_cell(failure)}"])
+    return "\n".join(lines) + "\n"
 
 
 def _write_summary(summary: dict[str, Any]) -> None:
@@ -649,12 +826,21 @@ def _write_summary(summary: dict[str, Any]) -> None:
         path = Path(destination)
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(summary, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    step_summary = os.getenv("GITHUB_STEP_SUMMARY")
+    if step_summary:
+        with Path(step_summary).open("a", encoding="utf-8") as summary_file:
+            summary_file.write(_summary_markdown(summary))
 
 
 def main() -> int:
     summary: dict[str, Any] = {
         "status": "running",
+        "applicationRelease": {
+            "tag": os.getenv("IMMICH_TEST_APP_VERSION", "PR candidate"),
+            "image": os.getenv("IMMICH_TEST_APP_IMAGE", "local checkout"),
+        },
         "serverVersion": None,
+        "apiStatus": {},
         "provisioned": {},
         "scenarios": [],
         "ownerLocalStacks": [],
@@ -665,6 +851,11 @@ def main() -> int:
         summary["serverVersion"] = provisioned.server_version
         summary["provisioned"] = {"users": len(provisioned.user_ids), "assets": asset_count}
         _exercise_partner_stacking(
+            provisioned,
+            summary["scenarios"],
+            summary["ownerLocalStacks"],
+        )
+        summary["apiStatus"] = _passed_api_status(
             provisioned,
             summary["scenarios"],
             summary["ownerLocalStacks"],
