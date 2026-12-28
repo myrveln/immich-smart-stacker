@@ -79,7 +79,18 @@ jobs:
 
       - name: Provision test users and assets
         run: python -m tests.integration.provision
+        env:
+          IMMICH_TEST_SUMMARY_FILE: ${{ runner.temp }}/immich-integration-summary.json
 
       - name: Remove disposable Immich and volumes
         if: always()
         run: docker compose --env-file tests/integration/immich-version.env down --volumes --remove-orphans
+
+      - name: Upload sanitized integration summary
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: immich-integration-summary
+          path: ${{ runner.temp }}/immich-integration-summary.json
+          if-no-files-found: ignore
+          retention-days: 7

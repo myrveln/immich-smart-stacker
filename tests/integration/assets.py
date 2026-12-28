@@ -19,6 +19,7 @@ ASSET_FIXTURES = (
     AssetFixture("match-a-2", "user_a", 0.25, "matching", 1),
     AssetFixture("match-b-1", "user_b", 0.5, "matching", 2),
     AssetFixture("match-b-2", "user_b", 0.75, "matching", 3),
+    AssetFixture("unrelated-match", "user_unrelated", 0.875, "matching", 5),
     AssetFixture("non-match", "user_a", 1.0, "different"),
     AssetFixture("outside-window", "user_b", 120.0, "matching", 4),
 )

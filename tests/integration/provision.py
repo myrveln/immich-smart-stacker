@@ -1,6 +1,10 @@
+import json
 import os
 import re
 import secrets
+import subprocess
+import sys
+import tempfile
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -13,7 +17,31 @@ from tests.integration.assets import ASSET_FIXTURES, fixture_timestamp, make_ass
 
 
 DEFAULT_API_URL = "http://127.0.0.1:2283/api"
-USER_KEY_PERMISSIONS = ["asset.upload"]
+STACKER_KEY_PERMISSIONS = sorted(
+    (
+        "asset.upload",
+        "asset.read",
+        "asset.view",
+        "user.read",
+        "partner.read",
+        "stack.read",
+        "stack.create",
+        "asset.update",
+    )
+)
+UPLOAD_KEY_PERMISSIONS = ["asset.upload"]
+SUMMARY_FIELDS = (
+    "inputAssetsTotal",
+    "assetsAfterUserFilter",
+    "assetsAfterTimeFilter",
+    "temporalClusters",
+    "candidateGroups",
+    "disjointTargets",
+    "stacksCreated",
+    "crossUserGroupsDetected",
+    "crossUserLocalTargets",
+    "inaccessibleAssets",
+)
 
 
 class IntegrationSetupError(RuntimeError):
@@ -24,8 +52,9 @@ class IntegrationSetupError(RuntimeError):
 class ProvisionedEnvironment:
     server_version: str
     user_ids: dict[str, str]
+    session_tokens: dict[str, str]
     api_keys: dict[str, str]
-    asset_ids: dict[str, list[str]]
+    asset_ids: dict[str, dict[str, str]]
 
 
 def _api_url() -> str:
@@ -71,17 +100,28 @@ def _request(
 
     if response.status_code not in expected_status:
         raise IntegrationSetupError(
-            f"Immich API {method} {path} returned HTTP {response.status_code}"
+            f"Immich API {method} returned HTTP {response.status_code}"
         )
     return response
 
 
-def _response_json(response: requests.Response, context: str) -> dict[str, Any]:
+def _response_body(response: requests.Response, context: str) -> Any:
     try:
-        body = response.json()
+        return response.json()
     except ValueError:
         raise IntegrationSetupError(f"Immich returned invalid JSON for {context}") from None
+
+
+def _response_json(response: requests.Response, context: str) -> dict[str, Any]:
+    body = _response_body(response, context)
     if not isinstance(body, dict):
+        raise IntegrationSetupError(f"Immich returned an invalid response for {context}")
+    return body
+
+
+def _response_list(response: requests.Response, context: str) -> list[dict[str, Any]]:
+    body = _response_body(response, context)
+    if not isinstance(body, list) or any(not isinstance(item, dict) for item in body):
         raise IntegrationSetupError(f"Immich returned an invalid response for {context}")
     return body
 
@@ -100,19 +140,29 @@ def _login(base_url: str, email: str, password: str) -> str:
     return access_token
 
 
-def _create_user_api_key(base_url: str, access_token: str, name: str) -> str:
+def _create_user_api_key(
+    base_url: str,
+    access_token: str,
+    name: str,
+    permissions: list[str],
+) -> str:
     response = _request(
         base_url,
         "POST",
         "/api-keys",
         token=access_token,
         expected_status=(201,),
-        json_body={"name": name, "permissions": USER_KEY_PERMISSIONS},
+        json_body={"name": name, "permissions": permissions},
     )
     body = _response_json(response, "API key creation")
     api_key = body.get("apiKey")
-    permissions = api_key.get("permissions") if isinstance(api_key, dict) else None
-    if permissions != USER_KEY_PERMISSIONS:
+    granted_permissions = api_key.get("permissions") if isinstance(api_key, dict) else None
+    if (
+        not isinstance(granted_permissions, list)
+        or any(not isinstance(permission, str) for permission in granted_permissions)
+        or set(granted_permissions) != set(permissions)
+        or len(granted_permissions) != len(permissions)
+    ):
         raise IntegrationSetupError("Immich API key did not retain the requested minimum permissions")
 
     secret = body.get("secret")
@@ -162,8 +212,13 @@ def provision_environment() -> ProvisionedEnvironment:
 
     user_ids: dict[str, str] = {}
     api_keys: dict[str, str] = {}
+    session_tokens: dict[str, str] = {}
     user_credentials: dict[str, tuple[str, str]] = {}
-    for owner, label in (("user_a", "A"), ("user_b", "B")):
+    for owner, label in (
+        ("user_a", "A"),
+        ("user_b", "B"),
+        ("user_unrelated", "Unrelated"),
+    ):
         email = f"user-{label.lower()}-{suffix}@example.invalid"
         password = secrets.token_urlsafe(32)
         user_response = _request(
@@ -187,21 +242,27 @@ def provision_environment() -> ProvisionedEnvironment:
         user_ids[owner] = user_id
         user_credentials[owner] = (email, password)
 
-    if len(set(user_ids.values())) != 2:
-        raise IntegrationSetupError("Immich did not create two distinct test users")
+    if len(set(user_ids.values())) != 3:
+        raise IntegrationSetupError("Immich did not create three distinct test users")
 
     for owner, (email, password) in user_credentials.items():
         token = _login(base_url, email, password)
+        session_tokens[owner] = token
         api_keys[owner] = _create_user_api_key(
             base_url,
             token,
             f"smart-stacker-integration-{owner}",
+            STACKER_KEY_PERMISSIONS if owner != "user_unrelated" else UPLOAD_KEY_PERMISSIONS,
         )
 
-    if len(set(api_keys.values())) != 2:
-        raise IntegrationSetupError("Immich did not create two distinct user API keys")
+    if len(set(api_keys.values())) != 3:
+        raise IntegrationSetupError("Immich did not create three distinct user API keys")
 
-    asset_ids: dict[str, list[str]] = {"user_a": [], "user_b": []}
+    asset_ids: dict[str, dict[str, str]] = {
+        "user_a": {},
+        "user_b": {},
+        "user_unrelated": {},
+    }
     start = datetime.now(timezone.utc) - timedelta(hours=1)
     for fixture in ASSET_FIXTURES:
         created_at = fixture_timestamp(start, fixture.offset_seconds)
@@ -229,24 +290,397 @@ def provision_environment() -> ProvisionedEnvironment:
         asset_id = _response_json(response, "asset upload").get("id")
         if not isinstance(asset_id, str) or not asset_id:
             raise IntegrationSetupError("Immich upload response did not contain an asset ID")
-        asset_ids[fixture.owner].append(asset_id)
+        asset_ids[fixture.owner][fixture.name] = asset_id
 
     return ProvisionedEnvironment(
         server_version=server_version,
         user_ids=user_ids,
+        session_tokens=session_tokens,
         api_keys=api_keys,
         asset_ids=asset_ids,
     )
 
 
-def main() -> None:
-    provisioned = provision_environment()
-    asset_count = sum(len(ids) for ids in provisioned.asset_ids.values())
-    print(
-        "Immich integration fixtures provisioned "
-        f"(server={provisioned.server_version}, users={len(provisioned.user_ids)}, assets={asset_count})"
+def _create_partner(
+    base_url: str,
+    provisioned: ProvisionedEnvironment,
+    sharer: str,
+    recipient: str,
+) -> None:
+    _request(
+        base_url,
+        "POST",
+        "/partners",
+        token=provisioned.session_tokens[sharer],
+        expected_status=(201,),
+        json_body={"sharedWithId": provisioned.user_ids[recipient]},
     )
 
 
+def _set_incoming_partner_timeline(
+    base_url: str,
+    provisioned: ProvisionedEnvironment,
+    recipient: str,
+    sharer: str,
+    enabled: bool,
+) -> None:
+    partners = _response_list(
+        _request(
+            base_url,
+            "GET",
+            "/partners?direction=shared-with",
+            token=provisioned.session_tokens[recipient],
+            expected_status=(200,),
+        ),
+        "incoming partners",
+    )
+    partner_id = provisioned.user_ids[sharer]
+    if sum(partner.get("id") == partner_id for partner in partners) != 1:
+        raise IntegrationSetupError("Incoming partner relationship was not returned as expected")
+
+    updated = _response_json(
+        _request(
+            base_url,
+            "PUT",
+            f"/partners/{partner_id}",
+            token=provisioned.session_tokens[recipient],
+            expected_status=(200,),
+            json_body={"inTimeline": enabled},
+        ),
+        "partner timeline update",
+    )
+    if updated.get("inTimeline") is not enabled:
+        raise IntegrationSetupError("Immich did not retain the requested partner timeline setting")
+
+
+def _run_stacker(
+    base_url: str,
+    api_key: str,
+    scenario: str,
+    *,
+    dry_run: bool,
+) -> dict[str, int]:
+    environment = {
+        name: os.environ[name]
+        for name in ("PATH", "HOME", "TMPDIR", "LANG", "LC_ALL")
+        if name in os.environ
+    }
+    environment.update(
+        {
+            "IMMICH_API_URL": base_url,
+            "IMMICH_API_KEY": api_key,
+            "ALL_USERS": "true",
+            "CROSS_USER_SHARED": "true",
+            "LAST_N_DAYS": "1",
+            "TEMPORAL_WINDOW": "2",
+            "HASH_THRESHOLD": "8",
+            "OUTPUT_JSON": "true",
+            "DRY_RUN": "true" if dry_run else "false",
+        }
+    )
+    command = [
+        sys.executable,
+        "-m",
+        "immich_smart_stacker",
+        "--all-users",
+        "--cross-user-shared",
+        "--last-n-days",
+        "1",
+        "--temporal-window",
+        "2",
+        "--hash-threshold",
+        "8",
+        "--output-json",
+    ]
+    if dry_run:
+        command.append("--dry-run")
+
+    try:
+        with tempfile.TemporaryDirectory(prefix="immich-stacker-state-") as temp_dir:
+            environment["SMART_STACKER_STATE_FILE"] = str(Path(temp_dir) / "state.json")
+            completed = subprocess.run(
+                command,
+                cwd=Path(__file__).resolve().parents[2],
+                env=environment,
+                capture_output=True,
+                text=True,
+                timeout=180,
+                check=False,
+            )
+    except subprocess.TimeoutExpired:
+        raise IntegrationSetupError(f"Smart Stacker {scenario} run timed out") from None
+
+    if completed.returncode != 0:
+        raise IntegrationSetupError(
+            f"Smart Stacker {scenario} run failed (exit={completed.returncode})"
+        )
+    try:
+        payload = json.loads(completed.stdout)
+    except json.JSONDecodeError:
+        raise IntegrationSetupError(f"Smart Stacker {scenario} returned invalid JSON") from None
+    if not isinstance(payload, dict) or payload.get("status") != "ok":
+        raise IntegrationSetupError(f"Smart Stacker {scenario} did not complete successfully")
+
+    raw_summary = payload.get("summary")
+    if not isinstance(raw_summary, dict):
+        raise IntegrationSetupError(f"Smart Stacker {scenario} omitted its summary")
+    counters = {field: raw_summary.get(field) for field in SUMMARY_FIELDS}
+    if any(type(value) is not int for value in counters.values()):
+        raise IntegrationSetupError(f"Smart Stacker {scenario} returned invalid counters")
+    return counters
+
+
+def _assert_counters(
+    scenario: str,
+    counters: dict[str, int],
+    expected: dict[str, int],
+) -> None:
+    for name, value in expected.items():
+        if counters.get(name) != value:
+            raise IntegrationSetupError(
+                f"{scenario}: expected {name}={value}, received {counters.get(name)}"
+            )
+
+
+def _get_stacks(base_url: str, api_key: str) -> list[dict[str, Any]]:
+    return _response_list(
+        _request(
+            base_url,
+            "GET",
+            "/stacks",
+            api_key=api_key,
+            expected_status=(200,),
+        ),
+        "stack listing",
+    )
+
+
+def _stack_asset_ids(stack: dict[str, Any]) -> set[str]:
+    assets = stack.get("assets")
+    if not isinstance(assets, list):
+        raise IntegrationSetupError("Immich stack response omitted its assets")
+    asset_ids = {asset.get("id") for asset in assets if isinstance(asset, dict)}
+    if len(asset_ids) != len(assets) or any(not isinstance(asset_id, str) for asset_id in asset_ids):
+        raise IntegrationSetupError("Immich stack response contained invalid asset data")
+    return asset_ids
+
+
+def _verify_owner_local_stack(
+    base_url: str,
+    provisioned: ProvisionedEnvironment,
+    owner: str,
+) -> tuple[str, int]:
+    owner_asset_ids = set(provisioned.asset_ids[owner].values())
+    target_asset_ids = {
+        asset_id
+        for fixture_name, asset_id in provisioned.asset_ids[owner].items()
+        if fixture_name.startswith("match-")
+    }
+    if len(target_asset_ids) != 2:
+        raise IntegrationSetupError("Expected exactly two matching assets for the stack owner")
+
+    stacks = _get_stacks(base_url, provisioned.api_keys[owner])
+    target_stacks = []
+    for stack in stacks:
+        asset_ids = _stack_asset_ids(stack)
+        if asset_ids.intersection(target_asset_ids):
+            target_stacks.append((stack, asset_ids))
+        if not asset_ids.issubset(owner_asset_ids):
+            raise IntegrationSetupError("A stack contained assets not owned by its authenticated user")
+
+    if len(target_stacks) != 1 or target_stacks[0][1] != target_asset_ids:
+        raise IntegrationSetupError("Immich did not create exactly one owner-local matching stack")
+    stack_id = target_stacks[0][0].get("id")
+    if not isinstance(stack_id, str) or not stack_id:
+        raise IntegrationSetupError("Immich stack response did not contain a stack ID")
+    return stack_id, len(stacks)
+
+
+def _delete_stack(
+    base_url: str,
+    provisioned: ProvisionedEnvironment,
+    owner: str,
+    stack_id: str,
+) -> None:
+    _request(
+        base_url,
+        "DELETE",
+        f"/stacks/{stack_id}",
+        token=provisioned.session_tokens[owner],
+        expected_status=(204,),
+    )
+    if _get_stacks(base_url, provisioned.api_keys[owner]):
+        raise IntegrationSetupError("Disposable stack cleanup did not remove the temporary stack")
+
+
+def _run_scenario(
+    base_url: str,
+    provisioned: ProvisionedEnvironment,
+    results: list[dict[str, Any]],
+    owner: str,
+    name: str,
+    *,
+    dry_run: bool,
+    expected: dict[str, int],
+) -> dict[str, int]:
+    counters = _run_stacker(
+        base_url,
+        provisioned.api_keys[owner],
+        name,
+        dry_run=dry_run,
+    )
+    _assert_counters(name, counters, expected)
+    results.append({"name": name, "counters": counters})
+    return counters
+
+
+def _exercise_partner_stacking(
+    provisioned: ProvisionedEnvironment,
+    results: list[dict[str, Any]],
+    stack_checks: list[dict[str, Any]],
+) -> None:
+    base_url = _api_url()
+    _create_partner(base_url, provisioned, "user_a", "user_b")
+    _set_incoming_partner_timeline(
+        base_url,
+        provisioned,
+        recipient="user_b",
+        sharer="user_a",
+        enabled=False,
+    )
+
+    _run_scenario(
+        base_url,
+        provisioned,
+        results,
+        "user_b",
+        "user_b_timeline_disabled_dry_run",
+        dry_run=True,
+        expected={
+            "inputAssetsTotal": 3,
+            "assetsAfterUserFilter": 3,
+            "assetsAfterTimeFilter": 3,
+            "temporalClusters": 1,
+            "candidateGroups": 1,
+            "disjointTargets": 1,
+            "stacksCreated": 0,
+            "crossUserGroupsDetected": 0,
+            "crossUserLocalTargets": 0,
+            "inaccessibleAssets": 0,
+        },
+    )
+
+    _set_incoming_partner_timeline(
+        base_url,
+        provisioned,
+        recipient="user_b",
+        sharer="user_a",
+        enabled=True,
+    )
+    expected_mixed_group = {
+        "inputAssetsTotal": 6,
+        "assetsAfterUserFilter": 6,
+        "assetsAfterTimeFilter": 6,
+        "temporalClusters": 1,
+        "candidateGroups": 1,
+        "disjointTargets": 1,
+        "stacksCreated": 1,
+        "crossUserGroupsDetected": 1,
+        "crossUserLocalTargets": 1,
+        "inaccessibleAssets": 0,
+    }
+    _run_scenario(
+        base_url,
+        provisioned,
+        results,
+        "user_b",
+        "user_b_timeline_enabled_dry_run",
+        dry_run=True,
+        expected=expected_mixed_group,
+    )
+    _run_scenario(
+        base_url,
+        provisioned,
+        results,
+        "user_b",
+        "user_b_real_stack_run",
+        dry_run=False,
+        expected=expected_mixed_group,
+    )
+
+    stack_id, stack_count = _verify_owner_local_stack(base_url, provisioned, "user_b")
+    stack_checks.append({"owner": "user_b", "stackCount": stack_count, "assetCount": 2})
+    _delete_stack(base_url, provisioned, "user_b", stack_id)
+
+    _create_partner(base_url, provisioned, "user_b", "user_a")
+    _set_incoming_partner_timeline(
+        base_url,
+        provisioned,
+        recipient="user_a",
+        sharer="user_b",
+        enabled=True,
+    )
+    _run_scenario(
+        base_url,
+        provisioned,
+        results,
+        "user_a",
+        "user_a_timeline_enabled_dry_run",
+        dry_run=True,
+        expected=expected_mixed_group,
+    )
+    _run_scenario(
+        base_url,
+        provisioned,
+        results,
+        "user_a",
+        "user_a_real_stack_run",
+        dry_run=False,
+        expected=expected_mixed_group,
+    )
+
+    _, stack_count = _verify_owner_local_stack(base_url, provisioned, "user_a")
+    stack_checks.append({"owner": "user_a", "stackCount": stack_count, "assetCount": 2})
+
+
+def _write_summary(summary: dict[str, Any]) -> None:
+    destination = os.getenv("IMMICH_TEST_SUMMARY_FILE")
+    if destination:
+        path = Path(destination)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(summary, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+
+def main() -> int:
+    summary: dict[str, Any] = {
+        "status": "running",
+        "serverVersion": None,
+        "provisioned": {},
+        "scenarios": [],
+        "ownerLocalStacks": [],
+    }
+    try:
+        provisioned = provision_environment()
+        asset_count = sum(len(assets) for assets in provisioned.asset_ids.values())
+        summary["serverVersion"] = provisioned.server_version
+        summary["provisioned"] = {"users": len(provisioned.user_ids), "assets": asset_count}
+        _exercise_partner_stacking(
+            provisioned,
+            summary["scenarios"],
+            summary["ownerLocalStacks"],
+        )
+    except IntegrationSetupError as exc:
+        summary["status"] = "failed"
+        summary["failure"] = str(exc)
+        _write_summary(summary)
+        print(json.dumps(summary, indent=2, sort_keys=True))
+        return 1
+
+    summary["status"] = "passed"
+    _write_summary(summary)
+    print(json.dumps(summary, indent=2, sort_keys=True))
+    return 0
+
+
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
